@@ -1,21 +1,20 @@
-#include <string.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/i2c_master.h"
-#include "driver/i2c_slave.h"
 
 
 #define SCL_IO_PIN CONFIG_I2C_MASTER_SCL
 #define SDA_IO_PIN CONFIG_I2C_MASTER_SDA
 #define MASTER_FREQUENCY CONFIG_I2C_MASTER_FREQUENCY
-#define SLAVE_ADRESS_TEMPERATURE 0x55
+#define SLAVE_ADDRESS_TEMPERATURE 0x55
 
-#define MPU6050_ADDR 0x68            // MPU6050 I2C adresi
-#define MPU6050_PWR_MGMT_1 0x6B      // Güç yönetimi register adresi
-#define MPU6050_ACCEL_XOUT_H 0x3B    // İvmeölçer verilerinin başlangıç adresi
+#define MPU6050_ADDR 0x68            // MPU6050 I2C address
+#define MPU6050_PWR_MGMT_1 0x6B      // Power management register
+#define MPU6050_ACCEL_XOUT_H 0x3B    // First accelerometer data register (ACCEL_XOUT_H)
 
 #define WINDOW_SIZE 3
 
@@ -23,7 +22,7 @@ typedef struct {
     int16_t acc_x;
     int16_t acc_y;
     int16_t acc_z;
-    
+
     //int16_t gyro_x;
     //int16_t gyro_y;
     //int16_t gyro_z;
@@ -32,69 +31,71 @@ typedef struct {
 typedef struct {
     uint16_t temperature;
     Mpu6050 imu;
-} Borda_package;
+} Board_package;
 
-// Veri okuma taskı için context
+// Context for the sensor read task
 typedef struct {
     i2c_master_dev_handle_t dev_handle_temperature;
     i2c_master_dev_handle_t dev_handle_imu;
     QueueHandle_t rawDataQueue;
-} SensorConxtext;
+} SensorContext;
 
-// Filtre taskı için context
+// Context for the filter task
 typedef struct {
     QueueHandle_t filteredDataQueue;
     QueueHandle_t rawDataQueue;
 } FilterContext;
 
 
-int compare(const void *a, const void *b) {
-    return (*(int*)a - *(int*)b);
+static int compare_u16(const void *a, const void *b) {
+    uint16_t x = *(const uint16_t*)a;
+    uint16_t y = *(const uint16_t*)b;
+    return (x > y) - (x < y);
 }
 
-void debug_i2c(Borda_package borda) {
-    printf("Temperature: %hu\n", borda.temperature);
-    printf("IMU: \n\tacc_x = %d\nacc_y = %d\nacc_z = %d", borda.imu.acc_x, borda.imu.acc_y, borda.imu.acc_z);
+void debug_i2c(Board_package board) {
+    printf("Temperature: %hu\n", board.temperature);
+    printf("IMU:\n\tacc_x = %d\n\tacc_y = %d\n\tacc_z = %d\n", board.imu.acc_x, board.imu.acc_y, board.imu.acc_z);
 }
 
 
 //////////////////////////////////////////////////
-// I2C Slave cihazları başlatma ve okuma işlemleri
+// I2C slave devices: init and read
 //////////////////////////////////////////////////
 
 /**
- * @brief MPU6050 sensörünü başlatır (uyandırır).
+ * @brief Wakes up the MPU6050 (it starts in sleep mode).
  */
-void mpu_init(SensorConxtext* ctx) {
+void mpu_init(SensorContext* ctx) {
     uint8_t reg_data[] = {MPU6050_PWR_MGMT_1, 0x00};
 
     ESP_ERROR_CHECK(i2c_master_transmit(ctx->dev_handle_imu, reg_data, sizeof(reg_data), -1));
 }
 
 /**
- * @brief I2C slavelerden(Arduino ve Mpu6050) veri okuyup Queue'ya gönderir.
+ * @brief Reads the I2C slaves (Arduino and MPU6050) and sends the data to rawDataQueue.
  */
 void read_sensor_data(void* pvParameters) {
-    SensorConxtext* s_context = (SensorConxtext*) pvParameters;
+    SensorContext* s_context = (SensorContext*) pvParameters;
 
     uint8_t reg_addr = MPU6050_ACCEL_XOUT_H;
     while(1) {
         uint8_t temperature_buffer[2] = {0};
-        uint8_t imu_buffer[6] = {0}; //acc_x, acc_y and acc_z = 6 bytes
+        uint8_t imu_buffer[6] = {0}; // acc_x, acc_y, acc_z = 6 bytes
 
-        // Sıcaklık okuma (arduino)
+        // Read temperature (Arduino)
         ESP_ERROR_CHECK(i2c_master_receive(s_context->dev_handle_temperature, temperature_buffer, sizeof(temperature_buffer), 1000));
-        uint16_t temperature = temperature_buffer[0] << 8 | temperature_buffer[1]; 
-        
-        // İvmeölçer okuma (MPU6050, acc_x, acc_y, acc_z)
+        uint16_t temperature = temperature_buffer[0] << 8 | temperature_buffer[1];
+
+        // Read accelerometer (MPU6050: acc_x, acc_y, acc_z)
         ESP_ERROR_CHECK(i2c_master_transmit_receive(s_context->dev_handle_imu, &reg_addr, 1, imu_buffer, sizeof(imu_buffer), 1000));
 
         int16_t acc_x = (int16_t)((imu_buffer[0] << 8) | imu_buffer[1]);
         int16_t acc_y = (int16_t)((imu_buffer[2] << 8) | imu_buffer[3]);
         int16_t acc_z = (int16_t)((imu_buffer[4] << 8) | imu_buffer[5]);
 
-        // Verilerin struct'a yerleştirilmesi
-        Borda_package borda = {
+        // Pack the readings into the struct
+        Board_package board = {
             .temperature = temperature,
             .imu = {
                 .acc_x = acc_x,
@@ -103,63 +104,57 @@ void read_sensor_data(void* pvParameters) {
             }
         };
 
-        xQueueSend(s_context->rawDataQueue, &borda, portMAX_DELAY);
+        xQueueSend(s_context->rawDataQueue, &board, portMAX_DELAY);
 
-        // Periyot
+        // Sampling period
         vTaskDelay(1000 / portTICK_PERIOD_MS);
     }
 }
 
 //////////////////////////////////////////////////
-// Filtre işlemi
+// Filtering
 //////////////////////////////////////////////////
 
 /**
- * @brief Bir pencere içerisindeki sıcaklık değerinin medianını hesaplar.
+ * @brief Returns the median of the temperature values in the window.
  */
 int temperature_median(uint16_t window[3]) {
     uint16_t temperature[] = {window[0], window[1], window[2]};
-    qsort(temperature, sizeof(temperature) / sizeof(uint16_t), sizeof(uint16_t), compare);
+    qsort(temperature, sizeof(temperature) / sizeof(uint16_t), sizeof(uint16_t), compare_u16);
     return temperature[1];
 }
 
 /**
- * @brief Raw data kuyruğundan(rawDataQueue) gelen verileri alır, pencere üzerinden filtre uygular
- *        ve filtrelenmiş veri kuyruğuna(filteredDataQueue) gönderir.
+ * @brief Takes samples from rawDataQueue, applies a median filter to the temperature
+ *        over a sliding window and sends the result to filteredDataQueue.
+ *        IMU values are passed through unfiltered.
  */
 void filter_data(void* pvParameters) {
-
     FilterContext* f_context = (FilterContext*) pvParameters;
 
-    Borda_package window[WINDOW_SIZE] = {0};
-    Borda_package rawData = {0};
-    Borda_package filteredData = {0};
+    Board_package window[WINDOW_SIZE] = {0};
+    Board_package rawData = {0};
+    Board_package filteredData = {0};
     uint32_t count = 0;
-    uint32_t idx = 1;
-    
 
     while (1) {
-        if(xQueueReceive(f_context->rawDataQueue, &rawData, portMAX_DELAY) == pdTRUE) {
+        if (xQueueReceive(f_context->rawDataQueue, &rawData, portMAX_DELAY) == pdTRUE) {
+            window[count % WINDOW_SIZE] = rawData;
+            count++;
 
-            if(count < 1) {
-                window[idx] = rawData;
-                count++;
-                idx++;
+            // Wait until the window is full
+            if (count < WINDOW_SIZE) {
                 continue;
             }
-            window[idx] = rawData;
-            count++;
-            idx = (idx + 1) % 3;
 
+            uint16_t temperature_window[WINDOW_SIZE] = {window[0].temperature, window[1].temperature, window[2].temperature};
             filteredData.imu = rawData.imu;
-            uint16_t temperature_window[3] = {window[0].temperature, window[1].temperature, window[2].temperature};
             filteredData.temperature = temperature_median(temperature_window);
 
             xQueueSend(f_context->filteredDataQueue, &filteredData, portMAX_DELAY);
             debug_i2c(filteredData);
         }
     }
-
 }
 
 
@@ -177,17 +172,17 @@ void app_main(void)
     i2c_master_bus_handle_t bus_handle;
     ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_config, &bus_handle));
 
-    // I2c slave arduino
+    // I2C slave: Arduino
     i2c_device_config_t dev_cfg_temperature = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = SLAVE_ADRESS_TEMPERATURE,
+        .device_address = SLAVE_ADDRESS_TEMPERATURE,
         .scl_speed_hz = MASTER_FREQUENCY
     };
 
     static i2c_master_dev_handle_t dev_handle_temperature;
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_cfg_temperature, &dev_handle_temperature));
 
-    //i2c slave MPU6050
+    // I2C slave: MPU6050
     i2c_device_config_t dev_cfg_imu = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = MPU6050_ADDR,
@@ -196,14 +191,15 @@ void app_main(void)
 
     static i2c_master_dev_handle_t dev_handle_imu;
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_cfg_imu, &dev_handle_imu));
-    /////////////////////////////////////////////////////////////////////////////// 
+
+    // Queues
     static QueueHandle_t rawDataQueue;
     static QueueHandle_t filteredDataQueue;
 
-    rawDataQueue = xQueueCreate(10, sizeof(Borda_package));
-    filteredDataQueue = xQueueCreate(10, sizeof(Borda_package));
+    rawDataQueue = xQueueCreate(10, sizeof(Board_package));
+    filteredDataQueue = xQueueCreate(10, sizeof(Board_package));
 
-    static SensorConxtext s_context = {0};
+    static SensorContext s_context = {0};
     s_context.dev_handle_temperature = dev_handle_temperature;
     s_context.dev_handle_imu = dev_handle_imu;
     s_context.rawDataQueue = rawDataQueue;
@@ -213,12 +209,10 @@ void app_main(void)
     f_context.rawDataQueue = rawDataQueue;
 
     mpu_init(&s_context);
-   
+
 
     xTaskCreate(read_sensor_data, "get_sensor_data", 4096, (void*) &s_context, tskIDLE_PRIORITY, NULL);
     xTaskCreate(filter_data, "filter_data", 4096, (void*) &f_context, tskIDLE_PRIORITY, NULL);
-    // TODO Bluetooth broadcast taskı 
-}   
+    // TODO: create the BLE broadcast task
+}
 
-
-// TODO BLUETOOTH taskı yap
