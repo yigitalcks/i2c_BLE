@@ -54,7 +54,7 @@ int compare(const void *a, const void *b) {
 
 void debug_i2c(Borda_package borda) {
     printf("Temperature: %hu\n", borda.temperature);
-    printf("IMU: \n\tacc_x = %u\nacc_y = %u\nacc_z = %u", borda.imu.acc_x, borda.imu.acc_y, borda.imu.acc_z);
+    printf("IMU: \n\tacc_x = %d\nacc_y = %d\nacc_z = %d", borda.imu.acc_x, borda.imu.acc_y, borda.imu.acc_z);
 }
 
 
@@ -89,9 +89,9 @@ void read_sensor_data(void* pvParameters) {
         // İvmeölçer okuma (MPU6050, acc_x, acc_y, acc_z)
         ESP_ERROR_CHECK(i2c_master_transmit_receive(s_context->dev_handle_imu, &reg_addr, 1, imu_buffer, sizeof(imu_buffer), 1000));
 
-        uint16_t acc_x = (imu_buffer[0] << 8) | imu_buffer[1];
-        uint16_t acc_y = (imu_buffer[2] << 8) | imu_buffer[3];
-        uint16_t acc_z = (imu_buffer[4] << 8) | imu_buffer[5];
+        int16_t acc_x = (int16_t)((imu_buffer[0] << 8) | imu_buffer[1]);
+        int16_t acc_y = (int16_t)((imu_buffer[2] << 8) | imu_buffer[3]);
+        int16_t acc_z = (int16_t)((imu_buffer[4] << 8) | imu_buffer[5]);
 
         // Verilerin struct'a yerleştirilmesi
         Borda_package borda = {
