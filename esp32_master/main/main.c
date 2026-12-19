@@ -18,6 +18,8 @@
 
 #define WINDOW_SIZE 3
 
+static const char *TAG = "i2c_ble";
+
 typedef struct {
     int16_t acc_x;
     int16_t acc_y;
@@ -84,11 +86,21 @@ void read_sensor_data(void* pvParameters) {
         uint8_t imu_buffer[6] = {0}; // acc_x, acc_y, acc_z = 6 bytes
 
         // Read temperature (Arduino)
-        ESP_ERROR_CHECK(i2c_master_receive(s_context->dev_handle_temperature, temperature_buffer, sizeof(temperature_buffer), 1000));
+        esp_err_t err = i2c_master_receive(s_context->dev_handle_temperature, temperature_buffer, sizeof(temperature_buffer), 1000);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Temperature read failed: %s", esp_err_to_name(err));
+            vTaskDelay(1000 / portTICK_PERIOD_MS);
+            continue;
+        }
         uint16_t temperature = temperature_buffer[0] << 8 | temperature_buffer[1];
 
         // Read accelerometer (MPU6050: acc_x, acc_y, acc_z)
-        ESP_ERROR_CHECK(i2c_master_transmit_receive(s_context->dev_handle_imu, &reg_addr, 1, imu_buffer, sizeof(imu_buffer), 1000));
+        err = i2c_master_transmit_receive(s_context->dev_handle_imu, &reg_addr, 1, imu_buffer, sizeof(imu_buffer), 1000);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "IMU read failed: %s", esp_err_to_name(err));
+            vTaskDelay(1000 / portTICK_PERIOD_MS);
+            continue;
+        }
 
         int16_t acc_x = (int16_t)((imu_buffer[0] << 8) | imu_buffer[1]);
         int16_t acc_y = (int16_t)((imu_buffer[2] << 8) | imu_buffer[3]);
